@@ -98,6 +98,8 @@ if "emi_phones" not in st.session_state:
     st.session_state.emi_phones = {}
 if "ai_chat_history" not in st.session_state:
     st.session_state.ai_chat_history = []
+if "bills_ai_history" not in st.session_state:
+    st.session_state.bills_ai_history = []
 if "show_ai_chat" not in st.session_state:
     st.session_state.show_ai_chat = False
 if "show_shafana_tracker" not in st.session_state:
@@ -698,6 +700,437 @@ def _save_statement_summary_to_bill_names(slot_key, rdata):
         unlock_statements.save_bill_names_web(bn)
         sync_bill_names_to_github(bn, commit_msg=f"Auto-sync {b_short} {s_month} summary")
 
+
+def _parse_inr_amount(val):
+    if val is None:
+        return 0.0
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).replace(",", "")
+    m = re.search(r"₹\s*(-?\d+(?:\.\d+)?)", s)
+    if not m:
+        m = re.search(r"(-?\d+(?:\.\d+)?)", s)
+    return float(m.group(1)) if m else 0.0
+
+def _is_own_emi_name(name_str):
+    low = (name_str or "").lower()
+    return any(tok in low for tok in ("saravana", "self", "my ", "own "))
+
+def _is_prev_payment_desc(desc_str):
+    u = (desc_str or "").upper()
+    return any(k in u for k in ("BPPY PYMT", "BBPS", "AUTOPAY", "PAYMENT RECEIVED", "PAYMENT THANK", "IMPS PYMT", "NEFT PYMT", "UPI PYMT", "CRED CLUB"))
+
+def _is_cashback_desc(desc_str):
+    u = (desc_str or "").upper()
+    return "CASHBACK" in u or "CASH BACK" in u
+
+def _compute_statement_share_breakdown(rdata, custom_names_map, paid_cards_map, is_summary=False):
+    b_short = rdata.get("bank_short", "") or rdata.get("bank_name", "Statement")
+    s_month = rdata.get("statement_month", "")
+    due_date = rdata.get("due_date", "")
+    total_due = _parse_inr_amount(rdata.get("total_due", 0.0))
+
+    raw_emis = rdata.get("ongoing_emis") or []
+    loan_map = {}
+    for e in raw_emis:
+        lid = str(e.get("loan_id", "")).strip()
+        if not lid:
+            continue
+        ename = (
+            custom_names_map.get(lid)
+            or e.get("custom_name")
+            or e.get("name")
+            or e.get("display_name")
+            or lid
+        )
+        is_p, p_dt = _is_card_paid(paid_cards_map, lid, ename)
+        loan_map[lid] = {
+            "loan_id": lid,
+            "name": str(ename),
+            "billed_amount": 0.0,
+            "fallback_monthly": _parse_inr_amount(e.get("monthly_emi", 0.0)),
+            "total_loan_amount": e.get("total_amount", ""),
+            "balance_tenure": e.get("balance_tenure", ""),
+            "is_own": _is_own_emi_name(str(ename)),
+            "is_paid": is_p,
+            "paid_date": p_dt,
+            "items": [],
+        }
+
+    non_emi_items = []
+    cashback_credit = 0.0
+    cashback_reversal = 0.0
+    prev_payment_credit = 0.0
+
+    def _match_loan_id(desc_str):
+        d = str(desc_str or "")
+        for lid in loan_map:
+            if lid and lid in d:
+                return lid
+        # Truncated HDFC loan prefix match (e.g. 00000000001484 -> 148456196)
+        m_tr = re.search(r"0{6,}(\d{4,})", d)
+        if m_tr:
+            frag = m_tr.group(1)
+            for lid in loan_map:
+                if lid.startswith(frag):
+                    return lid
+        return None
+
+    if not is_summary:
+        # First pass: collect Ref# -> loan_id mappings so CGST/SGST on processing fee attach to their loan
+        ref_to_loan = {}
+        all_date_groups = rdata.get("date_groups") or {}
+        for _dt, grp in all_date_groups.items():
+            for it in (grp.get("items") or []):
+                desc = str(it.get("description", ""))
+                lid = _match_loan_id(desc)
+                if lid:
+                    m_ref = re.search(r"Ref#\s*([A-Za-z0-9]+)", desc, re.I)
+                    if m_ref:
+                        ref_to_loan[m_ref.group(1)] = lid
+
+        # Detect pre-EMI conversion offset pairs (same amount debit + credit on conversion)
+        conv_credit_amts = {}
+        for _dt, grp in all_date_groups.items():
+            for it in (grp.get("items") or []):
+                desc = str(it.get("description", "")).upper()
+                amt = round(float(it.get("amount", 0.0) or 0.0), 2)
+                if it.get("is_credit") and ("EMI" in desc or "SMARTEMI" in desc or "LOAN" in desc or "MERCHANT" in desc) and not _is_cashback_desc(desc) and not _is_prev_payment_desc(desc):
+                    conv_credit_amts[amt] = conv_credit_amts.get(amt, 0) + 1
+
+        matched_conv_debits = {}
+        for dt_str, grp in all_date_groups.items():
+            d_key = re.sub(r"[^a-zA-Z0-9_]", "_", f"date_{b_short}_{s_month}_{dt_str}")
+            c_name = custom_names_map.get(d_key, "")
+            is_p, p_dt = _is_card_paid(paid_cards_map, d_key, c_name)
+            reg_items_for_date = []
+            reg_total_for_date = 0.0
+            for it in (grp.get("items") or []):
+                desc = str(it.get("description", ""))
+                amt = round(float(it.get("amount", 0.0) or 0.0), 2)
+                is_cr = bool(it.get("is_credit"))
+
+                if is_cr and _is_prev_payment_desc(desc):
+                    prev_payment_credit += amt
+                    continue
+                if _is_cashback_desc(desc):
+                    if is_cr:
+                        cashback_credit += amt
+                    else:
+                        cashback_reversal += amt
+                    continue
+
+                lid = _match_loan_id(desc)
+                if not lid:
+                    m_ref = re.search(r"Ref#\s*([A-Za-z0-9]+)", desc, re.I)
+                    if m_ref and m_ref.group(1) in ref_to_loan:
+                        lid = ref_to_loan[m_ref.group(1)]
+                if not lid and grp.get("has_emi") and len(loan_map) == 1 and (it.get("is_emi") or "GST" in desc.upper() or "FEE" in desc.upper()):
+                    lid = next(iter(loan_map.keys()))
+
+                if lid and lid in loan_map:
+                    signed = -amt if is_cr else amt
+                    loan_map[lid]["billed_amount"] = round(loan_map[lid]["billed_amount"] + signed, 2)
+                    loan_map[lid]["items"].append(f"{desc} ({'-' if is_cr else ''}₹{amt:,.2f})")
+                    continue
+
+                # Skip pre-EMI conversion offset debit/credit pair (net ₹0)
+                if is_cr and amt in conv_credit_amts:
+                    continue
+                if (not is_cr) and conv_credit_amts.get(amt, 0) > matched_conv_debits.get(amt, 0):
+                    matched_conv_debits[amt] = matched_conv_debits.get(amt, 0) + 1
+                    continue
+
+                if not is_cr and amt > 0:
+                    reg_items_for_date.append(f"{desc} (₹{amt:,.2f})")
+                    reg_total_for_date = round(reg_total_for_date + amt, 2)
+
+            if reg_total_for_date > 0:
+                non_emi_items.append({
+                    "date": dt_str,
+                    "label": c_name or dt_str,
+                    "amount": reg_total_for_date,
+                    "items": reg_items_for_date,
+                    "is_paid": is_p,
+                    "paid_date": p_dt,
+                })
+    else:
+        # Saved statement summary from bill_names.json
+        for dc in (rdata.get("date_cards") or []):
+            tot = round(float(dc.get("total", 0.0) or 0.0), 2)
+            if tot <= 0:
+                continue
+            b_key = str(dc.get("bill_key", ""))
+            fb_key = str(dc.get("fallback_key", ""))
+            c_name = custom_names_map.get(b_key) or custom_names_map.get(fb_key) or dc.get("custom_name", "")
+            matched_lid = b_key if b_key in loan_map else None
+            if not matched_lid:
+                for lid, lobj in loan_map.items():
+                    if lid in b_key or (c_name and lobj["name"].lower() in c_name.lower()):
+                        matched_lid = lid
+                        break
+            if matched_lid:
+                loan_map[matched_lid]["billed_amount"] = round(loan_map[matched_lid]["billed_amount"] + tot, 2)
+                loan_map[matched_lid]["items"].extend(dc.get("items") or [])
+            else:
+                is_p, p_dt = _is_card_paid(paid_cards_map, b_key, fb_key, c_name)
+                non_emi_items.append({
+                    "date": dc.get("date", ""),
+                    "label": c_name or dc.get("date", ""),
+                    "amount": tot,
+                    "items": dc.get("items") or [],
+                    "is_paid": is_p,
+                    "paid_date": p_dt,
+                })
+
+    emis_list = []
+    for lid, lobj in loan_map.items():
+        if lobj["billed_amount"] <= 0 and lobj["fallback_monthly"] > 0:
+            lobj["billed_amount"] = round(lobj["fallback_monthly"], 2)
+        emis_list.append(lobj)
+
+    friends_emis_total = round(sum(e["billed_amount"] for e in emis_list if not e["is_own"]), 2)
+    own_emis_total = round(sum(e["billed_amount"] for e in emis_list if e["is_own"]), 2)
+    all_emis_total = round(friends_emis_total + own_emis_total, 2)
+    non_emi_total = round(sum(x["amount"] for x in non_emi_items), 2)
+    net_cashback = round(cashback_credit - cashback_reversal, 2)
+
+    payable_excl_friends = round(max(0.0, total_due - friends_emis_total), 2) if total_due > 0 else round(own_emis_total + non_emi_total - max(0.0, net_cashback), 2)
+    payable_excl_all_emis = round(max(0.0, total_due - all_emis_total), 2) if total_due > 0 else round(max(0.0, non_emi_total - max(0.0, net_cashback)), 2)
+
+    return {
+        "bank_short": b_short,
+        "statement_month": s_month,
+        "due_date": due_date,
+        "is_live": not is_summary,
+        "total_due": round(total_due, 2),
+        "emis": emis_list,
+        "friends_emis_total": friends_emis_total,
+        "own_emis_total": own_emis_total,
+        "all_emis_total": all_emis_total,
+        "non_emi_items": non_emi_items,
+        "non_emi_total": non_emi_total,
+        "cashback_credit": round(cashback_credit, 2),
+        "cashback_reversal": round(cashback_reversal, 2),
+        "net_cashback": net_cashback,
+        "prev_payment_credit": round(prev_payment_credit, 2),
+        "payable_excl_friends": payable_excl_friends,
+        "payable_excl_all_emis": payable_excl_all_emis,
+    }
+
+def _get_all_bills_breakdowns(prefer_live_only=False):
+    bn = unlock_statements.load_bill_names_web()
+    custom_names_map = dict(bn.get("bill_names") or {})
+    custom_names_map.update(st.session_state.emi_nicknames)
+    paid_cards_map = dict(bn.get("paid_cards") or {})
+
+    breakdowns = []
+    seen = set()
+    for _k, rdata in (st.session_state.statements_data or {}).items():
+        if (rdata.get("shafana_meta") or {}).get("is_shafana") or (rdata.get("kayal_meta") or {}).get("is_kayal") or (rdata.get("payslip_meta") or {}).get("is_payslip"):
+            continue
+        bd = _compute_statement_share_breakdown(rdata, custom_names_map, paid_cards_map, is_summary=False)
+        breakdowns.append(bd)
+        seen.add(f"{bd['bank_short']}_{bd['statement_month']}")
+
+    if prefer_live_only and breakdowns:
+        return breakdowns
+
+    for _sk, s_obj in (bn.get("statement_summaries") or {}).items():
+        tag = f"{s_obj.get('bank_short', '')}_{s_obj.get('statement_month', '')}"
+        if tag in seen:
+            continue
+        breakdowns.append(_compute_statement_share_breakdown(s_obj, custom_names_map, paid_cards_map, is_summary=True))
+    return breakdowns
+
+def _format_bills_breakdown_for_ai(breakdowns):
+    if not breakdowns:
+        return "No credit card statements loaded or saved yet."
+    lines = []
+    for bd in breakdowns:
+        src_lbl = "LIVE UPLOADED PDF" if bd["is_live"] else "SAVED SUMMARY"
+        lines.append(f"* {bd['bank_short']} ({bd['statement_month']}) [{src_lbl}] — Total Statement Due: ₹{bd['total_due']:,.2f} (Due {bd['due_date']})")
+        lines.append(f"  - Whole Bill minus Friends' EMIs (Your Total Share to Pay): ₹{bd['payable_excl_friends']:,.2f}")
+        lines.append(f"  - Apart from ALL EMIs (Bill minus All EMIs): ₹{bd['payable_excl_all_emis']:,.2f}")
+        lines.append(f"  - Friends'/Other Borrowers' EMIs Total: ₹{bd['friends_emis_total']:,.2f} | Your Own EMIs Total: ₹{bd['own_emis_total']:,.2f} | All EMIs Total: ₹{bd['all_emis_total']:,.2f}")
+        if bd["emis"]:
+            for e in bd["emis"]:
+                owner_tag = "YOUR OWN EMI" if e["is_own"] else "FRIEND/BORROWER EMI"
+                p_tag = f"PAID {e['paid_date']}".strip() if e["is_paid"] else "UNPAID"
+                lines.append(f"    • {e['name']} (Loan #{e['loan_id']}) [{owner_tag} | {p_tag}]: ₹{e['billed_amount']:,.2f} ({e['balance_tenure']})")
+        if bd["non_emi_items"]:
+            lines.append(f"  - Non-EMI Regular Spends Total: ₹{bd['non_emi_total']:,.2f}")
+            for ni in bd["non_emi_items"]:
+                lines.append(f"    • {ni['date']} ({ni['label']}): ₹{ni['amount']:,.2f} — {', '.join(ni['items'][:3])}")
+        if bd["cashback_credit"] > 0 or bd["cashback_reversal"] > 0:
+            lines.append(f"  - Net Cashback: +₹{bd['net_cashback']:,.2f} (Earned ₹{bd['cashback_credit']:,.2f} − Reversal ₹{bd['cashback_reversal']:,.2f})")
+    return "\n".join(lines)
+
+def _answer_bills_ai_locally(question, breakdowns):
+    """100% Free deterministic local Bills AI — zero API key, zero cost, exact rupee math."""
+    if not breakdowns:
+        return "Upload an ICICI, HDFC, SBI, or Scapia statement PDF above and I'll calculate your exact share, friend EMI deductions, and non-EMI spend instantly (100% free, no API needed)."
+
+    q = (question or "").strip().lower()
+    # Filter to specific bank if mentioned
+    filtered = breakdowns
+    for b_tok, match_fn in [
+        ("hdfc", lambda b: "hdfc" in b["bank_short"].lower()),
+        ("swiggy", lambda b: "hdfc" in b["bank_short"].lower()),
+        ("icici", lambda b: "icici" in b["bank_short"].lower()),
+        ("amazon", lambda b: "icici" in b["bank_short"].lower()),
+        ("sbi", lambda b: "sbi" in b["bank_short"].lower()),
+        ("scapia", lambda b: "scapia" in b["bank_short"].lower()),
+    ]:
+        if b_tok in q:
+            sub = [b for b in breakdowns if match_fn(b)]
+            if sub:
+                filtered = sub
+                break
+
+    # Detect any specific borrower names mentioned in the question
+    all_emis_flat = []
+    for bd in filtered:
+        for e in bd["emis"]:
+            all_emis_flat.append((bd, e))
+
+    mentioned_emis = []
+    for bd, e in all_emis_flat:
+        tokens = [t for t in re.findall(r"[a-zA-Z]{3,}", e["name"].lower()) if t not in ("emi", "pro", "edge", "watch", "classic", "smart", "loan", "card", "bank")]
+        if any(t in q for t in tokens):
+            mentioned_emis.append((bd, e))
+
+    wants_subtract = any(k in q for k in ("apart from", "except", "without", "minus", "subtract", "excluding", "exclude", "other", "my share", "i have to pay", "whole amount", "what i pay", "how much i pay", "own share", "after emi", "non emi", "non-emi"))
+    wants_all_friends = any(k in q for k in ("other", "borrower", "friend", "all emi", "apart from emi", "without emi", "my share", "i have to pay", "whole amount"))
+
+    # Case 1: Specific borrower(s) asked WITHOUT subtracting from whole bill (e.g. "How much does Naveen owe?")
+    if mentioned_emis and not wants_subtract:
+        lines = ["**EMI Borrower Lookup:**"]
+        total_m = 0.0
+        for bd, e in mentioned_emis:
+            status = "✅ Paid" if e["is_paid"] else "⏳ Unpaid"
+            lines.append(f"- **{e['name']}** ({bd['bank_short']} · {bd['statement_month']}): **₹{e['billed_amount']:,.2f}** ({status} · {e['balance_tenure'] or 'Active'})")
+            total_m += e["billed_amount"]
+        if len(mentioned_emis) > 1:
+            lines.append(f"\n**Combined Total:** **₹{total_m:,.2f}**")
+        # Also show statement total minus this borrower for convenience
+        bd0 = mentioned_emis[0][0]
+        if bd0["total_due"] > 0:
+            rem = max(0.0, bd0["total_due"] - sum(e["billed_amount"] for b, e in mentioned_emis if b is bd0))
+            lines.append(f"\n💡 *{bd0['bank_short']} Whole Bill (₹{bd0['total_due']:,.2f}) minus this borrower = **₹{rem:,.2f}***")
+        return "\n".join(lines)
+
+    # Case 2: Cashback question
+    if "cashback" in q and not wants_subtract:
+        lines = ["**Cashback Summary:**"]
+        found_cb = False
+        for bd in filtered:
+            if bd["cashback_credit"] > 0 or bd["cashback_reversal"] > 0:
+                found_cb = True
+                lines.append(f"- **{bd['bank_short']} ({bd['statement_month']}):** Net **+₹{bd['net_cashback']:,.2f}** (Earned ₹{bd['cashback_credit']:,.2f} − Reversal ₹{bd['cashback_reversal']:,.2f})")
+        if not found_cb:
+            lines.append("No cashback credit/reversal lines found in the active statement(s).")
+        return "\n".join(lines)
+
+    # Case 3: Non-EMI spends / purchases list
+    if any(k in q for k in ("non-emi", "non emi", "regular", "purchase", "spends")) and "minus" not in q and "whole" not in q and "borrower" not in q:
+        lines = []
+        for bd in filtered:
+            lines.append(f"**{bd['bank_short']} ({bd['statement_month']}) — Non-EMI Spends:**")
+            if bd["non_emi_items"]:
+                for ni in bd["non_emi_items"]:
+                    lines.append(f"- **{ni['date']}** ({ni['label']}): **₹{ni['amount']:,.2f}** — {', '.join(ni['items'][:2])}")
+                lines.append(f"- **Total Non-EMI Spends:** **₹{bd['non_emi_total']:,.2f}**")
+            else:
+                lines.append("- No non-EMI debit spends found.")
+            if bd["cashback_credit"] > 0 or bd["cashback_reversal"] > 0:
+                lines.append(f"- **Net Cashback:** +₹{bd['net_cashback']:,.2f}")
+            lines.append(f"- **Statement Total Due minus All EMIs:** **₹{bd['payable_excl_all_emis']:,.2f}**")
+            lines.append("")
+        return "\n".join(lines).strip()
+
+    # Case 4: List each EMI borrower breakdown
+    if any(k in q for k in ("list emi", "each emi", "all borrower", "borrower breakdown", "who owes")):
+        lines = []
+        for bd in filtered:
+            lines.append(f"**{bd['bank_short']} ({bd['statement_month']}) — EMI Borrowers (Total Due: ₹{bd['total_due']:,.2f}):**")
+            if bd["emis"]:
+                for e in bd["emis"]:
+                    tag = "Your Own EMI" if e["is_own"] else "Borrower"
+                    st_lbl = "✅ Paid" if e["is_paid"] else "⏳ Unpaid"
+                    lines.append(f"- **{e['name']}** ({tag}): **₹{e['billed_amount']:,.2f}** · {st_lbl}")
+                lines.append(f"- **Friends' EMIs Subtotal:** **₹{bd['friends_emis_total']:,.2f}** | **Your Share (Whole Bill − Friends' EMIs):** **₹{bd['payable_excl_friends']:,.2f}**")
+            else:
+                lines.append("- No EMIs on this statement.")
+            lines.append("")
+        return "\n".join(lines).strip()
+
+    # Case 5 (Default & Primary): "Apart from EMI / minus Naveen & other borrowers — how much do I have to pay?"
+    lines = []
+    grand_due = 0.0
+    grand_friends = 0.0
+    grand_your_share = 0.0
+    grand_excl_all = 0.0
+    for bd in filtered:
+        src_badge = "Live PDF" if bd["is_live"] else "Saved Summary"
+        # If user named specific borrower(s) WITHOUT saying "other/all", subtract only those named borrowers; otherwise subtract all friend borrowers
+        if mentioned_emis and not wants_all_friends:
+            deduct_emis = [e for b, e in mentioned_emis if b is bd]
+        else:
+            deduct_emis = [e for e in bd["emis"] if not e["is_own"]]
+
+        deduct_sum = round(sum(e["billed_amount"] for e in deduct_emis), 2)
+        your_share = round(max(0.0, bd["total_due"] - deduct_sum), 2) if bd["total_due"] > 0 else bd["payable_excl_friends"]
+
+        grand_due += bd["total_due"]
+        grand_friends += deduct_sum
+        grand_your_share += your_share
+        grand_excl_all += bd["payable_excl_all_emis"]
+
+        lines.append(f"### {bd['bank_short']} ({bd['statement_month']}) · *{src_badge}*")
+        lines.append(f"- **Whole Statement Total Due:** **₹{bd['total_due']:,.2f}** *(Due {bd['due_date'] or '—'})*")
+        if deduct_emis:
+            b_list = ", ".join(f"{e['name']} (₹{e['billed_amount']:,.2f})" for e in deduct_emis)
+            lines.append(f"- **Minus Other Borrowers' EMIs:** **−₹{deduct_sum:,.2f}** — {b_list}")
+        else:
+            lines.append("- **Other Borrowers' EMIs:** ₹0.00")
+        lines.append(f"- ✅ **Your Total Share to Pay (Whole Bill − Borrowers' EMIs):** **₹{your_share:,.2f}**")
+        if bd["own_emis_total"] > 0:
+            own_names = ", ".join(f"{e['name']} (₹{e['billed_amount']:,.2f})" for e in bd["emis"] if e["is_own"])
+            lines.append(f"  - *Includes your own EMI:* {own_names}")
+            lines.append(f"- 🧾 **Apart from ALL EMIs (including your own):** **₹{bd['payable_excl_all_emis']:,.2f}**")
+        else:
+            lines.append(f"- 🧾 **Apart from ALL EMIs:** **₹{bd['payable_excl_all_emis']:,.2f}**")
+        if bd["non_emi_items"]:
+            lines.append(f"- **Regular Non-EMI Spends:** ₹{bd['non_emi_total']:,.2f} across {len(bd['non_emi_items'])} date card(s)")
+        if bd["cashback_credit"] > 0 or bd["cashback_reversal"] > 0:
+            lines.append(f"- **Net Cashback Adjusted:** +₹{bd['net_cashback']:,.2f}")
+        lines.append("")
+
+    if len(filtered) > 1:
+        lines.append(f"**Combined Across {len(filtered)} Statements:** Whole Bill ₹{grand_due:,.2f} − Borrowers' EMIs ₹{grand_friends:,.2f} = **₹{grand_your_share:,.2f} Your Share** *(₹{grand_excl_all:,.2f} apart from all EMIs)*")
+    return "\n".join(lines).strip()
+
+def _ask_bills_ai(question):
+    """Runs 100% Free Local Bills Math Engine first; uses Free-Tier Gemini Flash only if key is configured and question is open-ended."""
+    breakdowns = _get_all_bills_breakdowns(prefer_live_only=True)
+    local_ans = _answer_bills_ai_locally(question, breakdowns)
+    q_low = (question or "").lower()
+    # Deterministic math queries are always answered instantly & accurately for ₹0 locally
+    math_triggers = (
+        "apart from", "minus", "subtract", "without emi", "my share", "i have to pay",
+        "whole amount", "borrower", "how much", "cashback", "non-emi", "non emi", "list emi", "who owes"
+    )
+    if any(t in q_low for t in math_triggers):
+        return local_ans, "Free Built-In Bills Math (₹0)"
+    # For open-ended questions, try Free-Tier Gemini Flash if user has a free API key; otherwise return local answer
+    g_key = _get_gemini_api_key()
+    if g_key:
+        ok_g, ans_g = _ask_gemini_api(question, g_key)
+        if ok_g and ans_g:
+            return ans_g, "Free-Tier Gemini Flash"
+    return local_ans, "Free Built-In Bills Math (₹0)"
+
 def _build_compact_ai_context():
     ist_tz = timezone(timedelta(hours=5, minutes=30))
     now_ist = datetime.now(tz=ist_tz).strftime("%d %b %Y, %I:%M %p IST (%A)")
@@ -841,6 +1274,7 @@ def _build_compact_ai_context():
             for ex in (get_shared_expenses_store().get("entries") or [])
         ) + f"\nTotal Logged Expenses: ₹{sum(float(x.get('amount', 0)) for x in (get_shared_expenses_store().get('entries') or [])):,.2f}\n")
         + ("\n[CREDIT CARD STATEMENTS, EMIS & DATE-WISE PAID/UNPAID BILLS]\n" + "\n".join(stmt_lines) if stmt_lines else "\n[CREDIT CARD STATEMENTS]\nNone available.")
+        + "\n\n[PRE-COMPUTED BILLS SHARE & BORROWER MATH (EXACT)]\n" + _format_bills_breakdown_for_ai(_get_all_bills_breakdowns(prefer_live_only=False))
     )
 
 def _ask_gemini_api(user_prompt, api_key):
@@ -884,13 +1318,14 @@ def _ask_gemini_api(user_prompt, api_key):
     cached_m = st.session_state.get("working_gemini_model")
     if cached_m:
         candidates.append(cached_m)
+    # Strictly Google AI Studio FREE-TIER Flash / Flash-Lite models (never paid-only Pro/Ultra)
     for m in (
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-flash-lite-latest",
+        "gemini-flash-latest",
         "gemini-3.5-flash-lite",
         "gemini-3.5-flash",
-        "gemini-flash-latest",
-        "gemini-flash-lite-latest",
-        "gemini-3-flash-preview",
-        "gemini-2.5-flash",
     ):
         if m not in candidates:
             candidates.append(m)
@@ -929,7 +1364,7 @@ def _ask_gemini_api(user_prompt, api_key):
             m_id = (m_obj.get("name") or "").replace("models/", "").strip()
             methods = m_obj.get("supportedGenerationMethods") or []
             if "generateContent" in methods and m_id and m_id not in tried:
-                if not any(x in m_id for x in ("tts", "image", "embedding", "imagen", "veo", "aqa", "audio", "robotics", "computer-use")):
+                if ("flash" in m_id or "gemma" in m_id) and not any(x in m_id for x in ("pro", "ultra", "thinking", "tts", "image", "embedding", "imagen", "veo", "aqa", "audio", "robotics", "computer-use")):
                     avail.append(m_id)
         avail.sort(key=lambda x: (0 if "flash" in x else 1, 0 if "3.5" in x or "3" in x else 1, x))
         for m_id in avail[:4]:
@@ -2310,6 +2745,84 @@ def get_card_shuffle_html(dark_mode=True):
   </script>
 </body>
 </html>"""
+
+
+# --- In-Bills AI Assistant (100% Free Local Math + Free-Tier Gemini Flash) ---
+if st.session_state.active_nav == "statements":
+    _bills_bds = _get_all_bills_breakdowns(prefer_live_only=True)
+    if _bills_bds:
+        _is_live_loaded = any(b["is_live"] for b in _bills_bds)
+        _tot_due_sum = sum(b["total_due"] for b in _bills_bds)
+        _tot_friends_sum = sum(b["friends_emis_total"] for b in _bills_bds)
+        _tot_your_share = sum(b["payable_excl_friends"] for b in _bills_bds)
+        _tot_excl_all = sum(b["payable_excl_all_emis"] for b in _bills_bds)
+        _first_friend = next((e["name"].split()[0] for b in _bills_bds for e in b["emis"] if not e["is_own"]), "Naveen")
+        _exp_title = (
+            f"✨ Ask Bills AI (100% Free) — Your Share: ₹{_tot_your_share:,.2f} (Bill ₹{_tot_due_sum:,.2f} − Borrowers ₹{_tot_friends_sum:,.2f})"
+            if _tot_due_sum > 0 else "✨ Ask Bills AI (100% Free — No Paid API)"
+        )
+        with st.expander(_exp_title, expanded=_is_live_loaded):
+            st.markdown(
+                f"<div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin-bottom:12px;'>"
+                f"<div style='background:{bg_surface};border:1px solid {border_subtle};border-radius:12px;padding:10px 12px;'>"
+                f"<div style='font-size:10.5px;font-weight:700;color:{text_secondary};text-transform:uppercase;'>Whole Statement Due</div>"
+                f"<div style='font-size:17px;font-weight:800;color:{text_primary};margin-top:2px;'>₹{_tot_due_sum:,.2f}</div></div>"
+                f"<div style='background:{bg_surface};border:1px solid {border_subtle};border-radius:12px;padding:10px 12px;'>"
+                f"<div style='font-size:10.5px;font-weight:700;color:{text_secondary};text-transform:uppercase;'>Borrowers&#39; EMIs</div>"
+                f"<div style='font-size:17px;font-weight:800;color:#f59e0b;margin-top:2px;'>−₹{_tot_friends_sum:,.2f}</div></div>"
+                f"<div style='background:rgba(16,185,129,0.12);border:1.5px solid rgba(16,185,129,0.45);border-radius:12px;padding:10px 12px;'>"
+                f"<div style='font-size:10.5px;font-weight:700;color:#10b981;text-transform:uppercase;'>Your Share to Pay</div>"
+                f"<div style='font-size:17px;font-weight:800;color:#10b981;margin-top:2px;'>₹{_tot_your_share:,.2f}</div></div>"
+                f"<div style='background:{bg_surface};border:1px solid {border_subtle};border-radius:12px;padding:10px 12px;'>"
+                f"<div style='font-size:10.5px;font-weight:700;color:{text_secondary};text-transform:uppercase;'>Apart from All EMIs</div>"
+                f"<div style='font-size:17px;font-weight:800;color:#6366f1;margin-top:2px;'>₹{_tot_excl_all:,.2f}</div></div>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+
+            bq_cols = st.columns(4)
+            _bills_quick_q = None
+            if bq_cols[0].button(f"Minus {_first_friend} & borrowers", use_container_width=True, key="bai_q1"):
+                _bills_quick_q = f"Apart from {_first_friend} and other EMI borrowers, what is the whole amount I have to pay?"
+            if bq_cols[1].button("Apart from ALL EMIs", use_container_width=True, key="bai_q2"):
+                _bills_quick_q = "Apart from all EMIs, how much do I have to pay?"
+            if bq_cols[2].button("Each EMI borrower", use_container_width=True, key="bai_q3"):
+                _bills_quick_q = "List each EMI borrower breakdown"
+            if bq_cols[3].button("Non-EMI & cashback", use_container_width=True, key="bai_q4"):
+                _bills_quick_q = "Show my non-EMI spends and cashback"
+
+            with st.form(key="in_bills_ai_form", clear_on_submit=True):
+                bf_c1, bf_c2, bf_c3 = st.columns([4.4, 1.0, 0.9])
+                with bf_c1:
+                    _bills_typed_q = st.text_input(
+                        "Ask about this bill",
+                        placeholder=f"e.g. Apart from {_first_friend} & other EMI borrowers, how much do I have to pay?",
+                        label_visibility="collapsed",
+                        key="in_bills_ai_input",
+                    )
+                with bf_c2:
+                    _bills_ask_btn = st.form_submit_button("Ask AI", use_container_width=True, type="primary")
+                with bf_c3:
+                    _bills_clr_btn = st.form_submit_button("Clear", use_container_width=True)
+
+            if _bills_clr_btn:
+                st.session_state.bills_ai_history = []
+                st.rerun()
+
+            _final_bq = _bills_quick_q or (_bills_typed_q.strip() if _bills_ask_btn and _bills_typed_q.strip() else None)
+            if _final_bq:
+                _ans_txt, _eng_lbl = _ask_bills_ai(_final_bq)
+                st.session_state.bills_ai_history.append({"q": _final_bq, "a": _ans_txt, "engine": _eng_lbl})
+
+            for _bmsg in reversed(st.session_state.bills_ai_history[-4:]):
+                st.markdown(
+                    f"<div style='background:{bg_surface};border:1px solid {border_subtle};border-radius:12px;padding:10px 14px;margin-top:8px;'>"
+                    f"<div style='font-size:12px;font-weight:700;color:#6366f1;margin-bottom:4px;'>🙋 {html_lib.escape(_bmsg['q'])} "
+                    f"<span style='font-size:10px;font-weight:600;color:#10b981;margin-left:6px;'>· {html_lib.escape(_bmsg['engine'])}</span></div>"
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
+                st.markdown(_bmsg["a"])
 
 # --- Render Main View Content ---
 if st.session_state.active_nav in ("statements", "kayal", "shafana"):
